@@ -1,4 +1,3 @@
-
 name: Vortex Racing Android Build
 
 on:
@@ -29,7 +28,7 @@ jobs:
       - name: Configure Android SDK
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
           SDK="$RUNNER_TEMP/android-sdk"
 
@@ -50,7 +49,7 @@ jobs:
       - name: Install Android Components
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
 
@@ -63,63 +62,94 @@ jobs:
             "ndk;23.2.8568313" \
             "cmake;3.10.2.4988404"
 
+      - name: Verify Android SDK
+        run: |
+          set -euo pipefail
+
+          test -d "$ANDROID_HOME/platforms/android-34"
+          test -d "$ANDROID_HOME/build-tools/34.0.0"
+          test -f "$ANDROID_HOME/ndk/23.2.8568313/source.properties"
+          test -x "$ANDROID_HOME/cmake/3.10.2.4988404/bin/cmake"
+
       - name: Setup Godot 4.3
         uses: chickensoft-games/setup-godot@v2
         with:
           version: 4.3.0
           use-dotnet: false
 
-      - name: Install Export Templates
-        shell: bash
+      - name: Verify Godot
         run: |
           set -e
+          godot --version
 
-          mkdir -p "$HOME/.local/share/godot/export_templates/4.3.stable"
+      - name: Install Godot Export Templates
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          TEMPLATE_DIR="$HOME/.local/share/godot/export_templates/4.3.stable"
+
+          mkdir -p "$TEMPLATE_DIR"
 
           wget -q https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_export_templates.tpz -O "$RUNNER_TEMP/templates.tpz"
 
           mkdir -p "$RUNNER_TEMP/templates"
+
           unzip -q "$RUNNER_TEMP/templates.tpz" -d "$RUNNER_TEMP/templates"
 
-          cp -r "$RUNNER_TEMP/templates/templates/." "$HOME/.local/share/godot/export_templates/4.3.stable/"
+          cp -r "$RUNNER_TEMP/templates/templates/." "$TEMPLATE_DIR/"
 
-          test -s "$HOME/.local/share/godot/export_templates/4.3.stable/android_debug.apk"
+          test -s "$TEMPLATE_DIR/android_debug.apk"
 
       - name: Extract Project ZIP
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
-          ZIP="./update(1).zip"
+          ZIP="$GITHUB_WORKSPACE/update(1).zip"
 
-          test -f "$ZIP"
-
-          mkdir -p extracted
-          unzip -q "$ZIP" -d extracted
-
-          PROJECT=$(find extracted -type f -name project.godot -print -quit)
-
-          if [ -z "$PROJECT" ]; then
-            echo "ERROR: project.godot not found"
+          if [ ! -f "$ZIP" ]; then
+            echo "ERROR: update(1).zip not found in repository root."
             exit 1
           fi
 
-          echo "PROJECT_DIR=$(dirname "$PROJECT")" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/vortex-project"
 
-      - name: Verify Android Preset
+          unzip -q "$ZIP" -d "$RUNNER_TEMP/vortex-project"
+
+          PROJECT=$(find "$RUNNER_TEMP/vortex-project" \
+            -type f -name project.godot -print -quit)
+
+          if [ -z "$PROJECT" ]; then
+            echo "ERROR: project.godot not found inside ZIP."
+            exit 1
+          fi
+
+          PROJECT_DIR="$(realpath "$(dirname "$PROJECT")")"
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+          echo "Project directory: $PROJECT_DIR"
+
+      - name: Verify Android Export Preset
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
+          test -f "$PROJECT_DIR/project.godot"
           test -f "$PROJECT_DIR/export_presets.cfg"
 
           grep -q 'name="Android"' "$PROJECT_DIR/export_presets.cfg"
           grep -q 'platform="Android"' "$PROJECT_DIR/export_presets.cfg"
           grep -q 'architectures/arm64-v8a=true' "$PROJECT_DIR/export_presets.cfg"
 
-      - name: Configure Godot
+          echo "Android ARM64 preset verified."
+
+      - name: Configure Godot Android Environment
         shell: bash
         run: |
+          set -euo pipefail
+
           mkdir -p "$HOME/.config/godot"
 
           cat > "$HOME/.config/godot/editor_settings-4.tres" <<EOF
@@ -130,44 +160,76 @@ jobs:
           export/android/ndk_path = "$ANDROID_HOME/ndk/23.2.8568313"
           EOF
 
-      - name: Import Project
+      - name: Import Godot Project
+        shell: bash
         run: |
+          set -euo pipefail
+
           godot --headless --editor \
             --path "$PROJECT_DIR" \
             --import
 
-      - name: Validate Project
+      - name: Validate Godot Project
+        shell: bash
         run: |
+          set -euo pipefail
+
           godot --headless \
             --path "$PROJECT_DIR" \
             --quit
 
+      - name: Prepare APK Output Directory
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK_DIR="$PROJECT_DIR/build"
+
+          mkdir -p "$APK_DIR"
+
+          APK_DIR="$(realpath "$APK_DIR")"
+
+          test -d "$APK_DIR"
+          test -w "$APK_DIR"
+
+          echo "APK_DIR=$APK_DIR" >> "$GITHUB_ENV"
+
+          echo "APK output directory ready: $APK_DIR"
+
       - name: Export Android APK
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
-          mkdir -p "$PROJECT_DIR/build"
+          APK="$APK_DIR/VortexRacing-debug.apk"
 
           godot --headless \
             --path "$PROJECT_DIR" \
-            --export-debug "Android" \
-            "$PROJECT_DIR/build/VortexRacing-debug.apk"
+            --export-debug "Android" "$APK"
 
-          test -s "$PROJECT_DIR/build/VortexRacing-debug.apk"
+          if [ ! -s "$APK" ]; then
+            echo "ERROR: APK was not generated."
+            exit 1
+          fi
+
+          echo "APK generated successfully."
+          ls -lh "$APK"
 
       - name: Verify APK
+        shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
-          unzip -t "$PROJECT_DIR/build/VortexRacing-debug.apk"
+          APK="$APK_DIR/VortexRacing-debug.apk"
 
-          ls -lh "$PROJECT_DIR/build/VortexRacing-debug.apk"
+          unzip -t "$APK"
+
+          echo "APK integrity verified."
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: VortexRacing-debug-apk
-          path: extracted/**/build/VortexRacing-debug.apk
+          path: ${{ env.APK_DIR }}/VortexRacing-debug.apk
           if-no-files-found: error
           retention-days: 14
