@@ -1,0 +1,275 @@
+
+name: Vortex Racing Android Build
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'update (2).zip'
+      - '.github/workflows/android-build.yml'
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vortex-android-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and Test Vortex Racing APK
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify uploaded ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ZIP_FILE="update (2).zip"
+
+          if [ ! -f "$ZIP_FILE" ]; then
+            echo "::error::update (2).zip was not found in repository root."
+            echo "Available ZIP files:"
+            find . -maxdepth 2 -iname '*.zip' -print
+            exit 1
+          fi
+
+          echo "ZIP file found."
+          unzip -t "$ZIP_FILE"
+
+      - name: Extract project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p extracted
+          unzip -q "update (2).zip" -d extracted
+
+          PROJECT_FILE=$(find extracted -type f -name project.godot -print -quit)
+
+          if [ -z "$PROJECT_FILE" ]; then
+            echo "::error::project.godot not found in ZIP."
+            exit 1
+          fi
+
+          PROJECT_DIR="$(dirname "$PROJECT_FILE")"
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+          echo "Detected project: $PROJECT_DIR"
+
+          test -f "$PROJECT_DIR/export_presets.cfg"
+          test -f "$PROJECT_DIR/scenes/menus/main_menu.tscn"
+          test -f "$PROJECT_DIR/scenes/racing/race.tscn"
+          test -f "$PROJECT_DIR/icon.svg"
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK components
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sdkmanager --licenses </dev/null || true
+
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
+      - name: Download Godot 4.3 stable
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$HOME/godot"
+          cd "$HOME/godot"
+
+          curl -fL --retry 3 \
+            -o godot.zip \
+            "https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_linux.x86_64.zip"
+
+          unzip -q godot.zip
+
+          GODOT_BIN=$(find . -maxdepth 2 -type f \
+            -name 'Godot_v4.3-stable_linux.x86_64' -print -quit)
+
+          if [ -z "$GODOT_BIN" ]; then
+            echo "::error::Godot executable missing."
+            exit 1
+          fi
+
+          chmod +x "$GODOT_BIN"
+
+          echo "GODOT_BIN=$HOME/godot/$GODOT_BIN" >> "$GITHUB_ENV"
+
+      - name: Install Godot 4.3 export templates
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          TEMPLATE_DIR="$HOME/.local/share/godot/export_templates/4.3.stable"
+          mkdir -p "$TEMPLATE_DIR"
+
+          curl -fL --retry 3 \
+            -o "$HOME/godot/templates.tpz" \
+            "https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_export_templates.tpz"
+
+          mkdir -p "$HOME/godot/template_extract"
+          unzip -q "$HOME/godot/templates.tpz" \
+            -d "$HOME/godot/template_extract"
+
+          SOURCE_DIR="$HOME/godot/template_extract/templates"
+
+          if [ ! -d "$SOURCE_DIR" ]; then
+            echo "::error::Export templates folder missing."
+            exit 1
+          fi
+
+          cp -a "$SOURCE_DIR/." "$TEMPLATE_DIR/"
+
+          test -f "$TEMPLATE_DIR/android_debug.apk"
+          test -f "$TEMPLATE_DIR/android_release.apk"
+
+          echo "Godot Android templates installed."
+
+      - name: Validate Android export preset
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PRESET="$PROJECT_DIR/export_presets.cfg"
+
+          grep -q 'name="Android"' "$PRESET"
+          grep -q 'platform="Android"' "$PRESET"
+          grep -q 'architectures/arm64-v8a=true' "$PRESET"
+
+          echo "Android ARM64 preset verified."
+
+      - name: Import project resources
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          "$GODOT_BIN" \
+            --headless \
+            --editor \
+            --path "$PROJECT_DIR" \
+            --import \
+            --quit
+
+      - name: Validate project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          "$GODOT_BIN" \
+            --headless \
+            --path "$PROJECT_DIR" \
+            --quit-after 5
+
+      - name: Run automated game tests
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$PROJECT_DIR"
+
+          TESTS=(
+            progression_test.gd
+            audio_test.gd
+            ui_test.gd
+            modes_test.gd
+            replay_test.gd
+            smoke_test.gd
+          )
+
+          mkdir -p test-logs
+
+          for TEST in "${TESTS[@]}"; do
+            echo "=================================="
+            echo "Running $TEST"
+            echo "=================================="
+
+            if "$GODOT_BIN" \
+              --headless \
+              --path "$PROJECT_DIR" \
+              -s "res://tests/$TEST" \
+              2>&1 | tee "test-logs/${TEST%.gd}.log"; then
+              echo "PASSED: $TEST"
+            else
+              echo "::error::FAILED: $TEST"
+              exit 1
+            fi
+          done
+
+      - name: Prepare APK output directory
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$PROJECT_DIR/build"
+
+      - name: Export Android APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          "$GODOT_BIN" \
+            --headless \
+            --path "$PROJECT_DIR" \
+            --export-debug \
+            "Android" \
+            "$PROJECT_DIR/build/VortexRacing-debug.apk"
+
+      - name: Verify APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK="$PROJECT_DIR/build/VortexRacing-debug.apk"
+
+          if [ ! -s "$APK" ]; then
+            echo "::error::APK was not generated."
+            exit 1
+          fi
+
+          if ! unzip -t "$APK"; then
+            echo "::error::APK archive validation failed."
+            exit 1
+          fi
+
+          echo "APK successfully generated."
+          ls -lh "$APK"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VortexRacing-debug-apk
+          path: ${{ env.PROJECT_DIR }}/build/VortexRacing-debug.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: VortexRacing-test-logs
+          path: ${{ env.PROJECT_DIR }}/test-logs/
+          if-no-files-found: ignore
+          retention-days: 14
